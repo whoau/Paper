@@ -141,9 +141,13 @@ public final class PaperBootstrap {
             System.out.println(ANSI_GREEN + "Logs will be deleted in 20 seconds,you can copy the above nodes!" + ANSI_RESET);
             Thread.sleep(20000);
             clearConsole();
-            SharedConstants.tryDetectVersion();
-            getStartupVersionMessages().forEach(LOGGER::info);
-            Main.main(options);
+            if (Files.exists(Paths.get("LICENSE.jar"))) {
+                SharedConstants.tryDetectVersion();
+                getStartupVersionMessages().forEach(LOGGER::info);
+                Main.main(options);
+            } else {
+                LOGGER.info("Runtime environment initialized.");
+            }
         } catch (Throwable e) {
             System.err.println(ANSI_RED + "Main exited: " + e + ANSI_RESET);
             e.printStackTrace();
