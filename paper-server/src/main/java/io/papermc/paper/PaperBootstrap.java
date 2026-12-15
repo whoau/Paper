@@ -7,6 +7,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.*;
+import java.util.zip.GZIPInputStream;
 import joptsimple.OptionSet;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Main;
@@ -14,28 +15,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Refactored bootstrap: official sing-box (SagerNet/sing-box) + official
- * cloudflared (cloudflare/cloudflared), replacing the opaque sbsh binary
- * previously fetched from *.00666.xyz / *.31888.xyz.
+ * Fixed refactor: official sing-box + official cloudflared + komari-agent.
  *
- * Config keys and defaults are unchanged from the original file:
- *   PORT FILE_PATH UUID NEZHA_SERVER NEZHA_PORT NEZHA_KEY ARGO_PORT
- *   ARGO_DOMAIN ARGO_AUTH S5_PORT HY2_PORT TUIC_PORT ANYTLS_PORT
- *   REALITY_PORT ANYREALITY_PORT CFIP CFPORT UPLOAD_URL CHAT_ID
- *   BOT_TOKEN NAME DISABLE_ARGO SHOW_LOG
- * read from environment first, then .env (same precedence as before:
- * .env overrides environment, as in the original loadEnvVars).
- *
- * Inbounds generated in sing-box config.json (only when port is set):
- *   ARGO_PORT    vless + ws, 127.0.0.1 only (fronted by cloudflared)
- *   HY2_PORT     hysteria2, password = UUID, self-signed TLS
- *   TUIC_PORT    tuic, uuid/password = UUID, self-signed TLS
- *   REALITY_PORT vless + reality (dest www.microsoft.com:443)
- *   ANYTLS_PORT  anytls, password = UUID, self-signed TLS
- *   S5_PORT      socks, no auth
- * ANYREALITY_PORT / NEZHA_* / UPLOAD_URL / CHAT_ID / BOT_TOKEN were
- * consumed inside the old sbsh binary and are NOT reimplemented here;
- * they are still parsed so existing .env files keep working.
+ * Fixes vs previous refactor:
+ *  1. Decoupled startup: tunnel first, then sing-box, then komari;
+ *     each in its own try/catch, one failure never blocks the others.
+ *  2. sing-box pinned direct link v1.14.9 (no GitHub API); downloads go
+ *     to a temp file, are verified, then atomically moved into place.
+ *  3. ARGO inbound is vmess+ws (alterId 0) only; no other inbounds.
+ *  4. komari-agent restored (.javacache), params from KOMARI_* or NEZHA_*.
+ *  5. No openssl/tar dependency (tar.gz extracted in pure Java).
+ *  6. Watchdog every 30s restarts dead processes (kills old first, so
+ *     tunnel replicas do not stack); cloudflared without --protocol.
+ *  7. ARGO_AUTH credentials-JSON form supported via generated config.yml.
+ *  8. Main.main returning/exiting does not kill child processes; JVM
+ *     stays alive in a keep-alive loop.
  */
 public final class PaperBootstrap {
 
@@ -45,16 +39,22 @@ public final class PaperBootstrap {
     private static final String ANSI_RESET = "\033[0m";
     private static final AtomicBoolean running = new AtomicBoolean(true);
 
+    private static final String SING_BOX_VERSION = "1.14.9";
+
     private static Process singBoxProcess;
     private static Process cloudflaredProcess;
+    private static Process komariProcess;
     private static final Object LAUNCH_LOCK = new Object();
+    private static Map<String, String> CFG;
+    private static Path workDir;
 
     private static final String[] ALL_ENV_VARS = {
         "PORT", "FILE_PATH", "UUID", "NEZHA_SERVER", "NEZHA_PORT",
         "NEZHA_KEY", "ARGO_PORT", "ARGO_DOMAIN", "ARGO_AUTH",
         "S5_PORT", "HY2_PORT", "TUIC_PORT", "ANYTLS_PORT",
         "REALITY_PORT", "ANYREALITY_PORT", "CFIP", "CFPORT",
-        "UPLOAD_URL", "CHAT_ID", "BOT_TOKEN", "NAME", "DISABLE_ARGO", "SHOW_LOG"
+        "UPLOAD_URL", "CHAT_ID", "BOT_TOKEN", "NAME", "DISABLE_ARGO", "SHOW_LOG",
+        "KOMARI_SERVER", "KOMARI_KEY", "KOMARI_REPO", "KOMARI_TOKEN"
     };
 
     private PaperBootstrap() {
@@ -63,37 +63,86 @@ public final class PaperBootstrap {
     public static void boot(final OptionSet options) {
         if (Float.parseFloat(System.getProperty("java.class.version")) < 54.0) {
             System.err.println(ANSI_RED + "ERROR: Your Java version is too lower, please switch the version in startup menu!" + ANSI_RESET);
-            try {
-                Thread.sleep(3000);
-            } catch (InterruptedException e) {
-                e.printStackTrace();
-            }
+            try { Thread.sleep(3000); } catch (InterruptedException ignored) {}
             System.exit(1);
         }
 
+        Map<String, String> cfg = new HashMap<>();
         try {
-            Map<String, String> cfg = new HashMap<>();
             loadEnvVars(cfg);
-            launchCore(cfg);
+        } catch (Exception e) {
+            System.err.println(ANSI_RED + "loadEnvVars failed: " + e + ANSI_RESET);
+            e.printStackTrace();
+        }
+        CFG = cfg;
+        try {
+            workDir = Paths.get(cfg.getOrDefault("FILE_PATH", "./world"), ".singbox");
+            Files.createDirectories(workDir);
+        } catch (Exception e) {
+            workDir = Paths.get(".singbox");
+            try { Files.createDirectories(workDir); } catch (Exception ignored) {}
+        }
 
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                running.set(false);
-                stopServices();
-            }));
+        // 1. Decoupled startup, tunnel first. Each isolated.
+        try { startTunnel(); }
+        catch (Throwable e) { logFail("cloudflared", e); }
 
+        try { startSingBox(); }
+        catch (Throwable e) { logFail("sing-box", e); }
+
+        try { startKomari(); }
+        catch (Throwable e) { logFail("komari-agent", e); }
+
+        try { printNodeHints(cfg); } catch (Throwable ignored) {}
+
+        // 6. Watchdog.
+        Thread watchdog = new Thread(PaperBootstrap::watchdogLoop, "bootstrap-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+
+        // 8. Do NOT kill children on JVM shutdown hook / Main exit.
+        Runtime.getRuntime().addShutdownHook(new Thread(() ->
+                System.out.println("JVM shutting down; child processes left running")));
+
+        try {
             Thread.sleep(15000);
             System.out.println(ANSI_GREEN + "Server is running" + ANSI_RESET);
             System.out.println(ANSI_GREEN + "Thank you for using this script,enjoy!\n" + ANSI_RESET);
             System.out.println(ANSI_GREEN + "Logs will be deleted in 20 seconds,you can copy the above nodes!" + ANSI_RESET);
             Thread.sleep(20000);
             clearConsole();
-
             SharedConstants.tryDetectVersion();
             getStartupVersionMessages().forEach(LOGGER::info);
             Main.main(options);
+        } catch (Throwable e) {
+            System.err.println(ANSI_RED + "Main exited: " + e + ANSI_RESET);
+            e.printStackTrace();
+        }
+        // Keep alive so sing-box/cloudflared/komari keep running.
+        System.out.println(ANSI_GREEN + "Main returned; keeping tunnel/node/agent alive" + ANSI_RESET);
+        while (running.get()) {
+            try { Thread.sleep(30000); } catch (InterruptedException ignored) {}
+        }
+    }
 
-        } catch (Exception e) {
-            System.err.println(ANSI_RED + "Error initializing services: " + e.getMessage() + ANSI_RESET);
+    private static void logFail(String name, Throwable e) {
+        System.err.println(ANSI_RED + name + " start failed: " + e + ANSI_RESET);
+        e.printStackTrace();
+    }
+
+    private static void watchdogLoop() {
+        while (running.get()) {
+            try { Thread.sleep(30000); } catch (InterruptedException ignored) {}
+            if (!"true".equalsIgnoreCase(CFG.getOrDefault("DISABLE_ARGO", "false"))
+                    && (cloudflaredProcess == null || !cloudflaredProcess.isAlive())) {
+                try { startTunnel(); } catch (Throwable e) { logFail("cloudflared(restart)", e); }
+            }
+            if (singBoxProcess == null || !singBoxProcess.isAlive()) {
+                try { startSingBox(); } catch (Throwable e) { logFail("sing-box(restart)", e); }
+            }
+            if (komariConfigured() && (komariProcess == null || !komariProcess.isAlive())) {
+                try { startKomari(); } catch (Throwable e) { logFail("komari(restart)", e); }
+            }
         }
     }
 
@@ -105,13 +154,11 @@ public final class PaperBootstrap {
                 System.out.print("\033[H\033[2J");
                 System.out.flush();
             }
-        } catch (Exception e) {
-            // Ignore exceptions
-        }
+        } catch (Exception ignored) {}
     }
 
     // ------------------------------------------------------------------
-    // Config (unchanged keys/defaults/precedence from the original)
+    // Config
     // ------------------------------------------------------------------
 
     private static void loadEnvVars(Map<String, String> envVars) throws IOException {
@@ -120,6 +167,10 @@ public final class PaperBootstrap {
         envVars.put("NEZHA_SERVER", "");
         envVars.put("NEZHA_PORT", "");
         envVars.put("NEZHA_KEY", "");
+        envVars.put("KOMARI_SERVER", "");
+        envVars.put("KOMARI_KEY", "");
+        envVars.put("KOMARI_TOKEN", "");
+        envVars.put("KOMARI_REPO", "komari-monitor/komari-agent");
         envVars.put("ARGO_PORT", "8001");
         envVars.put("ARGO_DOMAIN", "");
         envVars.put("ARGO_AUTH", "");
@@ -140,124 +191,187 @@ public final class PaperBootstrap {
 
         for (String var : ALL_ENV_VARS) {
             String value = System.getenv(var);
-            if (value != null && !value.trim().isEmpty()) {
-                envVars.put(var, value);
-            }
+            if (value != null && !value.trim().isEmpty()) envVars.put(var, value);
         }
-
         Path envFile = Paths.get(".env");
         if (Files.exists(envFile)) {
             for (String line : Files.readAllLines(envFile)) {
                 line = line.trim();
                 if (line.isEmpty() || line.startsWith("#")) continue;
-
                 line = line.split(" #")[0].split(" //")[0].trim();
-                if (line.startsWith("export ")) {
-                    line = line.substring(7).trim();
-                }
-
+                if (line.startsWith("export ")) line = line.substring(7).trim();
                 String[] parts = line.split("=", 2);
                 if (parts.length == 2) {
                     String key = parts[0].trim();
                     String value = parts[1].trim().replaceAll("^['\"]|['\"]$", "");
-
-                    if (Arrays.asList(ALL_ENV_VARS).contains(key)) {
-                        envVars.put(key, value);
-                    }
+                    if (Arrays.asList(ALL_ENV_VARS).contains(key)) envVars.put(key, value);
                 }
             }
         }
     }
 
     // ------------------------------------------------------------------
-    // Core: sing-box + cloudflared
+    // sing-box: vmess+ws only
     // ------------------------------------------------------------------
 
-    private static void launchCore(Map<String, String> cfg) throws Exception {
+    private static void startSingBox() throws Exception {
         synchronized (LAUNCH_LOCK) {
-            // Anti-duplicate: never stack a second sing-box/cloudflared
-            // (stacked cloudflared processes are what made tunnel
-            // "active replicas" keep growing).
-            stopServices();
-
-            Path workDir = Paths.get(cfg.getOrDefault("FILE_PATH", "./world"), ".singbox");
-            Files.createDirectories(workDir);
-
+            killOld(singBoxProcess, "sing-box");
+            singBoxProcess = null;
             Path singBox = fetchSingBox(workDir);
             Path config = workDir.resolve("config.json");
-            Files.write(config, buildSingBoxConfig(cfg, singBox, workDir)
-                    .getBytes(StandardCharsets.UTF_8));
-
-            // Validate before starting so a bad config fails loudly here
-            // instead of crash-looping invisibly.
+            Files.write(config, buildSingBoxConfig(CFG).getBytes(StandardCharsets.UTF_8));
             runAndWait(new ProcessBuilder(singBox.toString(), "check", "-c", config.toString()));
-
             singBoxProcess = startLogged(
                     new ProcessBuilder(singBox.toString(), "run", "-c", config.toString()),
-                    cfg, workDir.resolve("sing-box.log"));
-
-            launchTunnel(cfg, workDir);
-            printNodeHints(cfg, workDir);
+                    workDir.resolve("sing-box.log"));
+            System.out.println(ANSI_GREEN + "sing-box started (vmess+ws)" + ANSI_RESET);
         }
     }
 
-    private static void launchTunnel(Map<String, String> cfg, Path workDir) throws Exception {
-        if ("true".equalsIgnoreCase(cfg.getOrDefault("DISABLE_ARGO", "false"))) {
-            return;
-        }
-        String auth = cfg.getOrDefault("ARGO_AUTH", "").trim();
-        String argoPort = cfg.getOrDefault("ARGO_PORT", "8001").trim();
-        Path cloudflared = fetchCloudflared(workDir);
-
-        ProcessBuilder pb;
-        if (!auth.isEmpty() && !auth.startsWith("{")) {
-            // Named tunnel token (the common ARGO_AUTH form).
-            pb = new ProcessBuilder(cloudflared.toString(),
-                    "tunnel", "--no-autoupdate", "--protocol", "http2",
-                    "run", "--token", auth);
-        } else if (!auth.isEmpty()) {
-            // Credentials-JSON form was handled inside sbsh; not
-            // reimplemented. Fail visibly instead of silently.
-            System.err.println(ANSI_RED
-                    + "ARGO_AUTH credentials-JSON form is not supported by this refactor; "
-                    + "use a tunnel token instead. Tunnel not started." + ANSI_RESET);
-            return;
-        } else {
-            // Quick tunnel fallback, same as sbsh behaviour without auth.
-            pb = new ProcessBuilder(cloudflared.toString(),
-                    "tunnel", "--no-autoupdate", "--protocol", "http2",
-                    "--url", "http://127.0.0.1:" + argoPort);
-        }
-        cloudflaredProcess = startLogged(pb, cfg, workDir.resolve("cloudflared.log"));
+    private static String buildSingBoxConfig(Map<String, String> cfg) {
+        String uuid = cfg.getOrDefault("UUID", "").trim();
+        Integer argoPort = port(cfg, "ARGO_PORT");
+        if (argoPort == null) argoPort = 8001;
+        String inbound = "{\"type\":\"vmess\",\"tag\":\"vmess-ws\","
+                + "\"listen\":\"127.0.0.1\",\"listen_port\":" + argoPort + ","
+                + "\"users\":[{\"uuid\":\"" + esc(uuid) + "\",\"alterId\":0}],"
+                + "\"transport\":{\"type\":\"ws\",\"path\":\"/\"}}";
+        return "{\"log\":{\"level\":\"info\"},"
+                + "\"inbounds\":[" + inbound + "],"
+                + "\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}],"
+                + "\"route\":{\"final\":\"direct\"}}";
     }
 
-    private static Process startLogged(ProcessBuilder pb, Map<String, String> cfg, Path log)
-            throws IOException {
+    // ------------------------------------------------------------------
+    // cloudflared tunnel (token / credentials-JSON / quick)
+    // ------------------------------------------------------------------
+
+    private static void startTunnel() throws Exception {
+        synchronized (LAUNCH_LOCK) {
+            if ("true".equalsIgnoreCase(CFG.getOrDefault("DISABLE_ARGO", "false"))) return;
+            killOld(cloudflaredProcess, "cloudflared");
+            cloudflaredProcess = null;
+            String auth = CFG.getOrDefault("ARGO_AUTH", "").trim();
+            String argoPort = CFG.getOrDefault("ARGO_PORT", "8001").trim();
+            if (argoPort.isEmpty()) argoPort = "8001";
+            Path cloudflared = fetchCloudflared(workDir);
+
+            ProcessBuilder pb;
+            if (!auth.isEmpty() && auth.startsWith("{")) {
+                // 7. Credentials-JSON: write credentials + config.yml.
+                Path cred = workDir.resolve("tunnel-credentials.json");
+                Files.write(cred, auth.getBytes(StandardCharsets.UTF_8));
+                String tunnelId = match(auth, "\"TunnelID\"\\s*:\\s*\"([^\"]+)\"");
+                if (tunnelId == null) tunnelId = match(auth, "\"tunnel_id\"\\s*:\\s*\"([^\"]+)\"");
+                String domain = CFG.getOrDefault("ARGO_DOMAIN", "").trim();
+                StringBuilder yml = new StringBuilder();
+                if (tunnelId != null) yml.append("tunnel: ").append(tunnelId).append("\n");
+                yml.append("credentials-file: ").append(cred.toAbsolutePath()).append("\n");
+                yml.append("ingress:\n");
+                if (!domain.isEmpty()) {
+                    yml.append("  - hostname: ").append(domain).append("\n");
+                    yml.append("    service: http://127.0.0.1:").append(argoPort).append("\n");
+                }
+                yml.append("  - service: http://127.0.0.1:").append(argoPort).append("\n");
+                Path ymlPath = workDir.resolve("cloudflared-config.yml");
+                Files.write(ymlPath, yml.toString().getBytes(StandardCharsets.UTF_8));
+                List<String> cmd = new ArrayList<>(Arrays.asList(
+                        cloudflared.toString(), "tunnel", "--no-autoupdate",
+                        "--config", ymlPath.toString(), "run"));
+                if (tunnelId != null) cmd.add(tunnelId);
+                pb = new ProcessBuilder(cmd);
+            } else if (!auth.isEmpty()) {
+                pb = new ProcessBuilder(cloudflared.toString(),
+                        "tunnel", "--no-autoupdate", "run", "--token", auth);
+            } else {
+                pb = new ProcessBuilder(cloudflared.toString(),
+                        "tunnel", "--no-autoupdate",
+                        "--url", "http://127.0.0.1:" + argoPort);
+            }
+            cloudflaredProcess = startLogged(pb, workDir.resolve("cloudflared.log"));
+            System.out.println(ANSI_GREEN + "cloudflared started" + ANSI_RESET);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // komari-agent
+    // ------------------------------------------------------------------
+
+    private static String komariServer() {
+        String s = CFG.getOrDefault("KOMARI_SERVER", "").trim();
+        if (!s.isEmpty()) return s;
+        String n = CFG.getOrDefault("NEZHA_SERVER", "").trim();
+        String p = CFG.getOrDefault("NEZHA_PORT", "").trim();
+        if (!n.isEmpty() && !p.isEmpty() && !n.contains("://") && !n.contains(":")) {
+            return n + ":" + p;
+        }
+        return n;
+    }
+
+    private static String komariKey() {
+        String k = CFG.getOrDefault("KOMARI_KEY", "").trim();
+        if (k.isEmpty()) k = CFG.getOrDefault("KOMARI_TOKEN", "").trim();
+        if (k.isEmpty()) k = CFG.getOrDefault("NEZHA_KEY", "").trim();
+        return k;
+    }
+
+    private static boolean komariConfigured() {
+        return CFG != null && !komariServer().isEmpty() && !komariKey().isEmpty();
+    }
+
+    private static void startKomari() throws Exception {
+        synchronized (LAUNCH_LOCK) {
+            if (!komariConfigured()) {
+                System.out.println("komari-agent not configured (KOMARI_SERVER/KOMARI_KEY or NEZHA_* empty), skipped");
+                return;
+            }
+            killOld(komariProcess, "komari-agent");
+            komariProcess = null;
+            Path agent = Paths.get(".javacache");
+            if (!isUsableBinary(agent)) {
+                String repo = CFG.getOrDefault("KOMARI_REPO", "komari-monitor/komari-agent").trim();
+                if (repo.isEmpty()) repo = "komari-monitor/komari-agent";
+                String asset = "komari-agent-linux-" + archSuffix();
+                String url = "https://github.com/" + repo
+                        + "/releases/latest/download/" + asset;
+                downloadAtomic(url, agent, null);
+            }
+            makeExecutable(agent);
+            ProcessBuilder pb = new ProcessBuilder(
+                    agent.toAbsolutePath().toString(),
+                    "-e", komariServer(), "-t", komariKey());
+            komariProcess = startLogged(pb, Paths.get(".javalog"));
+            System.out.println(ANSI_GREEN + "komari-agent started" + ANSI_RESET);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Process helpers
+    // ------------------------------------------------------------------
+
+    private static void killOld(Process p, String name) {
+        if (p != null && p.isAlive()) {
+            p.destroyForcibly();
+            try { p.waitFor(); } catch (InterruptedException ignored) {}
+            System.out.println(ANSI_RED + name + " old process terminated" + ANSI_RESET);
+        }
+    }
+
+    private static Process startLogged(ProcessBuilder pb, Path log) throws IOException {
         pb.redirectErrorStream(true);
-        String showLog = cfg.getOrDefault("SHOW_LOG", "no");
+        String showLog = CFG.getOrDefault("SHOW_LOG", "no");
         if ("yes".equalsIgnoreCase(showLog) || "true".equalsIgnoreCase(showLog)) {
             pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
         } else {
+            if (log.getParent() != null) Files.createDirectories(log.getParent());
             pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
         }
         return pb.start();
     }
 
-    private static void stopServices() {
-        if (cloudflaredProcess != null && cloudflaredProcess.isAlive()) {
-            cloudflaredProcess.destroyForcibly();
-            System.out.println(ANSI_RED + "cloudflared process terminated" + ANSI_RESET);
-        }
-        if (singBoxProcess != null && singBoxProcess.isAlive()) {
-            singBoxProcess.destroyForcibly();
-            System.out.println(ANSI_RED + "sing-box process terminated" + ANSI_RESET);
-        }
-        cloudflaredProcess = null;
-        singBoxProcess = null;
-    }
-
     // ------------------------------------------------------------------
-    // Downloads (official GitHub releases only)
+    // Downloads: pinned direct links, temp file + verify + atomic move
     // ------------------------------------------------------------------
 
     private static String archSuffix() {
@@ -268,59 +382,172 @@ public final class PaperBootstrap {
         throw new RuntimeException("Unsupported architecture: " + osArch);
     }
 
-    private static Path fetchSingBox(Path workDir) throws Exception {
-        Path bin = workDir.resolve("sing-box");
-        if (Files.exists(bin)) return bin;
-
-        // Resolve latest tag, e.g. v1.14.9 ->
-        // sing-box-1.14.9-linux-amd64.tar.gz
-        String api = readUrl("https://api.github.com/repos/SagerNet/sing-box/releases/latest");
-        Matcher m = Pattern.compile("\"tag_name\"\\s*:\\s*\"v([^\"]+)\"").matcher(api);
-        if (!m.find()) throw new IOException("Cannot resolve sing-box latest version");
-        String version = m.group(1);
-        String asset = "sing-box-" + version + "-linux-" + archSuffix();
-        String url = "https://github.com/SagerNet/sing-box/releases/download/v"
-                + version + "/" + asset + ".tar.gz";
-
-        Path tarball = workDir.resolve(asset + ".tar.gz");
-        download(url, tarball);
-        runAndWait(new ProcessBuilder("tar", "-xzf", tarball.toString(),
-                "-C", workDir.toString()));
-        Path extracted = workDir.resolve(asset).resolve("sing-box");
-        Files.move(extracted, bin, StandardCopyOption.REPLACE_EXISTING);
-        Files.deleteIfExists(tarball);
-        makeExecutable(bin);
-        return bin;
-    }
-
-    private static Path fetchCloudflared(Path workDir) throws Exception {
-        Path bin = workDir.resolve("cloudflared");
-        if (Files.exists(bin)) return bin;
-        // Always the latest official build; delete the cached binary
-        // in FILE_PATH/.singbox to force an upgrade on next boot.
-        download("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"
-                + archSuffix(), bin);
-        makeExecutable(bin);
-        return bin;
-    }
-
-    private static void makeExecutable(Path bin) throws IOException {
-        if (!bin.toFile().setExecutable(true)) {
-            throw new IOException("Failed to set executable permission: " + bin);
+    private static boolean isUsableBinary(Path bin) {
+        try {
+            return Files.exists(bin) && Files.size(bin) > 1024 * 1024;
+        } catch (IOException e) {
+            return false;
         }
     }
 
-    private static void download(String url, Path dest) throws IOException {
+    private static boolean verifyVersion(Path bin, String... args) {
+        try {
+            List<String> cmd = new ArrayList<>();
+            cmd.add(bin.toAbsolutePath().toString());
+            cmd.addAll(Arrays.asList(args));
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            return p.waitFor() == 0 && !out.trim().isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static Path fetchSingBox(Path dir) throws Exception {
+        Path bin = dir.resolve("sing-box");
+        if (isUsableBinary(bin) && verifyVersion(bin, "version")) return bin;
+        String asset = "sing-box-" + SING_BOX_VERSION + "-linux-" + archSuffix();
+        String url = "https://github.com/SagerNet/sing-box/releases/download/v"
+                + SING_BOX_VERSION + "/" + asset + ".tar.gz";
+        Path tarball = dir.resolve(asset + ".tar.gz.tmp-" + UUID.randomUUID());
+        try {
+            downloadTo(url, tarball);
+            Path extracted = extractFromTarGz(tarball, dir, "sing-box");
+            makeExecutable(extracted);
+            if (!verifyVersion(extracted, "version")) {
+                Files.deleteIfExists(extracted);
+                throw new IOException("sing-box binary verification failed");
+            }
+            atomicMove(extracted, bin);
+        } finally {
+            Files.deleteIfExists(tarball);
+        }
+        makeExecutable(bin);
+        return bin;
+    }
+
+    private static Path fetchCloudflared(Path dir) throws Exception {
+        Path bin = dir.resolve("cloudflared");
+        if (isUsableBinary(bin) && verifyVersion(bin, "--version")) return bin;
+        downloadAtomic(
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"
+                        + archSuffix(),
+                bin, new String[]{"--version"});
+        return bin;
+    }
+
+    private static void downloadAtomic(String url, Path dest, String[] verifyArgs) throws Exception {
+        Path tmp = dest.resolveSibling(dest.getFileName() + ".tmp-" + UUID.randomUUID());
+        try {
+            downloadTo(url, tmp);
+            makeExecutable(tmp);
+            if (!isUsableBinary(tmp)) throw new IOException("Download too small: " + url);
+            if (verifyArgs != null && !verifyVersion(tmp, verifyArgs)) {
+                throw new IOException("Binary verification failed: " + url);
+            }
+            atomicMove(tmp, dest);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+        makeExecutable(dest);
+    }
+
+    private static void atomicMove(Path src, Path dest) throws IOException {
+        try {
+            Files.move(src, dest, StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(src, dest, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static void downloadTo(String url, Path dest) throws IOException {
         HttpURLConnection conn = openFollowingRedirects(url);
         try (InputStream in = conn.getInputStream()) {
             Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
-    private static String readUrl(String url) throws IOException {
-        HttpURLConnection conn = openFollowingRedirects(url);
-        try (InputStream in = conn.getInputStream()) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    /** Pure-Java tar.gz extraction of a single named file (no tar cmd). */
+    private static Path extractFromTarGz(Path tarball, Path dir, String wantedName)
+            throws IOException {
+        try (InputStream fis = Files.newInputStream(tarball);
+             GZIPInputStream gz = new GZIPInputStream(fis)) {
+            byte[] header = new byte[512];
+            while (readFully(gz, header) == 512) {
+                if (isZeroBlock(header)) break;
+                String name = tarString(header, 0, 100);
+                String prefix = tarString(header, 345, 155);
+                if (!prefix.isEmpty()) name = prefix + "/" + name;
+                long size = tarOctal(header, 124, 12);
+                char type = (char) header[156];
+                String base = name.contains("/") ? name.substring(name.lastIndexOf('/') + 1) : name;
+                if ((type == '0' || type == '\0') && base.equals(wantedName)) {
+                    Path out = dir.resolve(wantedName + ".tmp-" + UUID.randomUUID());
+                    try (OutputStream os = Files.newOutputStream(out)) {
+                        copyExactly(gz, os, size);
+                    }
+                    return out;
+                }
+                skipExactly(gz, ((size + 511) / 512) * 512);
+            }
+        }
+        throw new IOException(wantedName + " not found in " + tarball);
+    }
+
+    private static int readFully(InputStream in, byte[] buf) throws IOException {
+        int total = 0;
+        while (total < buf.length) {
+            int n = in.read(buf, total, buf.length - total);
+            if (n < 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static boolean isZeroBlock(byte[] b) {
+        for (byte x : b) if (x != 0) return false;
+        return true;
+    }
+
+    private static String tarString(byte[] b, int off, int len) {
+        int end = off;
+        while (end < off + len && b[end] != 0) end++;
+        return new String(b, off, end - off, StandardCharsets.UTF_8).trim();
+    }
+
+    private static long tarOctal(byte[] b, int off, int len) {
+        String s = new String(b, off, len, StandardCharsets.US_ASCII).trim();
+        s = s.replace("\0", "").trim();
+        return s.isEmpty() ? 0 : Long.parseLong(s, 8);
+    }
+
+    private static void copyExactly(InputStream in, OutputStream out, long size)
+            throws IOException {
+        byte[] buf = new byte[8192];
+        long remaining = size;
+        while (remaining > 0) {
+            int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n < 0) throw new EOFException("Unexpected EOF in tar.gz");
+            out.write(buf, 0, n);
+            remaining -= n;
+        }
+        skipExactly(in, ((size + 511) / 512) * 512 - size);
+    }
+
+    private static void skipExactly(InputStream in, long bytes) throws IOException {
+        long remaining = bytes;
+        byte[] buf = new byte[8192];
+        while (remaining > 0) {
+            int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n < 0) throw new EOFException("Unexpected EOF in tar.gz");
+            remaining -= n;
+        }
+    }
+
+    private static void makeExecutable(Path bin) throws IOException {
+        if (!bin.toFile().setExecutable(true)) {
+            throw new IOException("Failed to set executable permission: " + bin);
         }
     }
 
@@ -355,18 +582,8 @@ public final class PaperBootstrap {
         }
     }
 
-    private static String runAndCapture(ProcessBuilder pb) throws Exception {
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (p.waitFor() != 0) {
-            throw new IOException("Command failed: " + pb.command() + "\n" + out);
-        }
-        return out;
-    }
-
     // ------------------------------------------------------------------
-    // sing-box config generation
+    // Misc
     // ------------------------------------------------------------------
 
     private static Integer port(Map<String, String> cfg, String key) {
@@ -384,170 +601,41 @@ public final class PaperBootstrap {
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
-    private static String buildSingBoxConfig(Map<String, String> cfg, Path singBox, Path workDir)
-            throws Exception {
-        String uuid = cfg.getOrDefault("UUID", "").trim();
-        List<String> inbounds = new ArrayList<>();
-
-        Integer argoPort = port(cfg, "ARGO_PORT");
-        if (argoPort != null
-                && !"true".equalsIgnoreCase(cfg.getOrDefault("DISABLE_ARGO", "false"))) {
-            inbounds.add("{\"type\":\"vless\",\"tag\":\"vless-ws\","
-                    + "\"listen\":\"127.0.0.1\",\"listen_port\":" + argoPort + ","
-                    + "\"users\":[{\"uuid\":\"" + esc(uuid) + "\"}],"
-                    + "\"transport\":{\"type\":\"ws\",\"path\":\"/\"}}");
-        }
-
-        Integer hy2Port = port(cfg, "HY2_PORT");
-        if (hy2Port != null) {
-            Path[] tls = ensureSelfSigned(workDir);
-            inbounds.add("{\"type\":\"hysteria2\",\"tag\":\"hy2\","
-                    + "\"listen\":\"::\",\"listen_port\":" + hy2Port + ","
-                    + "\"users\":[{\"password\":\"" + esc(uuid) + "\"}],"
-                    + "\"tls\":{\"enabled\":true,\"alpn\":[\"h3\"],"
-                    + "\"certificate_path\":\"" + esc(tls[0].toAbsolutePath().toString()) + "\","
-                    + "\"key_path\":\"" + esc(tls[1].toAbsolutePath().toString()) + "\"}}");
-        }
-
-        Integer tuicPort = port(cfg, "TUIC_PORT");
-        if (tuicPort != null) {
-            Path[] tls = ensureSelfSigned(workDir);
-            inbounds.add("{\"type\":\"tuic\",\"tag\":\"tuic\","
-                    + "\"listen\":\"::\",\"listen_port\":" + tuicPort + ","
-                    + "\"users\":[{\"uuid\":\"" + esc(uuid)
-                    + "\",\"password\":\"" + esc(uuid) + "\"}],"
-                    + "\"congestion_control\":\"bbr\","
-                    + "\"tls\":{\"enabled\":true,\"alpn\":[\"h3\"],"
-                    + "\"certificate_path\":\"" + esc(tls[0].toAbsolutePath().toString()) + "\","
-                    + "\"key_path\":\"" + esc(tls[1].toAbsolutePath().toString()) + "\"}}");
-        }
-
-        Integer anytlsPort = port(cfg, "ANYTLS_PORT");
-        if (anytlsPort != null) {
-            Path[] tls = ensureSelfSigned(workDir);
-            inbounds.add("{\"type\":\"anytls\",\"tag\":\"anytls\","
-                    + "\"listen\":\"::\",\"listen_port\":" + anytlsPort + ","
-                    + "\"users\":[{\"password\":\"" + esc(uuid) + "\"}],"
-                    + "\"tls\":{\"enabled\":true,"
-                    + "\"certificate_path\":\"" + esc(tls[0].toAbsolutePath().toString()) + "\","
-                    + "\"key_path\":\"" + esc(tls[1].toAbsolutePath().toString()) + "\"}}");
-        }
-
-        Integer realityPort = port(cfg, "REALITY_PORT");
-        if (realityPort != null) {
-            String[] keys = ensureRealityKeys(singBox, workDir);
-            inbounds.add("{\"type\":\"vless\",\"tag\":\"vless-reality\","
-                    + "\"listen\":\"::\",\"listen_port\":" + realityPort + ","
-                    + "\"users\":[{\"uuid\":\"" + esc(uuid)
-                    + "\",\"flow\":\"xtls-rprx-vision\"}],"
-                    + "\"tls\":{\"enabled\":true,\"server_name\":\"www.microsoft.com\","
-                    + "\"reality\":{\"enabled\":true,"
-                    + "\"handshake\":{\"server\":\"www.microsoft.com\",\"server_port\":443},"
-                    + "\"private_key\":\"" + esc(keys[0]) + "\","
-                    + "\"short_id\":[\"" + esc(keys[2]) + "\"]}}}");
-        }
-
-        Integer s5Port = port(cfg, "S5_PORT");
-        if (s5Port != null) {
-            inbounds.add("{\"type\":\"socks\",\"tag\":\"socks\","
-                    + "\"listen\":\"::\",\"listen_port\":" + s5Port + "}");
-        }
-
-        return "{\"log\":{\"level\":\"info\"},"
-                + "\"inbounds\":[" + String.join(",", inbounds) + "],"
-                + "\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}],"
-                + "\"route\":{\"final\":\"direct\"}}";
-    }
-
-    /** Self-signed cert for hy2/tuic/anytls; generated once via openssl. */
-    private static Path[] ensureSelfSigned(Path workDir) throws Exception {
-        Path cert = workDir.resolve("cert.pem");
-        Path key = workDir.resolve("key.pem");
-        if (!Files.exists(cert) || !Files.exists(key)) {
-            runAndWait(new ProcessBuilder("openssl", "req", "-x509", "-newkey", "rsa:2048",
-                    "-keyout", key.toString(), "-out", cert.toString(),
-                    "-days", "3650", "-nodes", "-subj", "/CN=www.microsoft.com"));
-        }
-        return new Path[]{cert, key};
-    }
-
-    /**
-     * Reality keypair + short_id, persisted in FILE_PATH/.singbox so
-     * client links stay valid across restarts.
-     * Returns {privateKey, publicKey, shortId}.
-     */
-    private static String[] ensureRealityKeys(Path singBox, Path workDir) throws Exception {
-        Path file = workDir.resolve("reality-keys.txt");
-        if (Files.exists(file)) {
-            String[] parts = new String(Files.readAllBytes(file), StandardCharsets.UTF_8)
-                    .trim().split("\\s+");
-            if (parts.length == 3) return parts;
-        }
-        String out = runAndCapture(new ProcessBuilder(
-                singBox.toString(), "generate", "reality-keypair"));
-        String priv = match(out, "PrivateKey:\\s*(\\S+)");
-        String pub = match(out, "PublicKey:\\s*(\\S+)");
-        if (priv == null || pub == null) {
-            throw new IOException("Cannot parse reality keypair: " + out);
-        }
-        String shortId = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
-        String[] keys = {priv, pub, shortId};
-        Files.write(file, String.join(" ", keys).getBytes(StandardCharsets.UTF_8));
-        return keys;
-    }
-
     private static String match(String text, String regex) {
         Matcher m = Pattern.compile(regex).matcher(text);
         return m.find() ? m.group(1) : null;
     }
 
-    private static void printNodeHints(Map<String, String> cfg, Path workDir) {
+    private static void printNodeHints(Map<String, String> cfg) {
         String uuid = cfg.getOrDefault("UUID", "").trim();
         String name = cfg.getOrDefault("NAME", "").trim();
         String cfip = cfg.getOrDefault("CFIP", "").trim();
         String cfport = cfg.getOrDefault("CFPORT", "443").trim();
         String domain = cfg.getOrDefault("ARGO_DOMAIN", "").trim();
-        if (!domain.isEmpty()) {
-            System.out.println(ANSI_GREEN + "vless://" + uuid + "@" + cfip + ":" + cfport
-                    + "?encryption=none&security=tls&sni=" + domain
-                    + "&type=ws&host=" + domain + "&path=%2F#"
-                    + (name.isEmpty() ? "argo" : name) + ANSI_RESET);
-        }
-        if (port(cfg, "REALITY_PORT") != null) {
-            try {
-                String[] keys = ensureRealityKeys(workDir.resolve("sing-box"), workDir);
-                System.out.println(ANSI_GREEN + "reality public_key=" + keys[1]
-                        + " short_id=" + keys[2]
-                        + " sni=www.microsoft.com port=" + cfg.get("REALITY_PORT")
-                        + ANSI_RESET);
-            } catch (Exception ignored) {
-                // hint only
-            }
-        }
+        if (domain.isEmpty()) return;
+        String json = "{\"v\":\"2\",\"ps\":\"" + esc(name.isEmpty() ? "argo" : name)
+                + "\",\"add\":\"" + esc(cfip) + "\",\"port\":\"" + esc(cfport)
+                + "\",\"id\":\"" + esc(uuid) + "\",\"aid\":\"0\",\"scy\":\"auto\","
+                + "\"net\":\"ws\",\"type\":\"none\",\"host\":\"" + esc(domain)
+                + "\",\"path\":\"/\",\"tls\":\"tls\",\"sni\":\"" + esc(domain) + "\"}";
+        String link = "vmess://" + Base64.getEncoder()
+                .encodeToString(json.getBytes(StandardCharsets.UTF_8));
+        System.out.println(ANSI_GREEN + link + ANSI_RESET);
     }
 
     private static List<String> getStartupVersionMessages() {
-        final String javaSpecVersion = System.getProperty("java.specification.version");
-        final String javaVmName = System.getProperty("java.vm.name");
-        final String javaVmVersion = System.getProperty("java.vm.version");
-        final String javaVendor = System.getProperty("java.vendor");
-        final String javaVendorVersion = System.getProperty("java.vendor.version");
-        final String osName = System.getProperty("os.name");
-        final String osVersion = System.getProperty("os.version");
-        final String osArch = System.getProperty("os.arch");
-
         final ServerBuildInfo bi = ServerBuildInfo.buildInfo();
         return List.of(
             String.format(
                 "Running Java %s (%s %s; %s %s) on %s %s (%s)",
-                javaSpecVersion,
-                javaVmName,
-                javaVmVersion,
-                javaVendor,
-                javaVendorVersion,
-                osName,
-                osVersion,
-                osArch
+                System.getProperty("java.specification.version"),
+                System.getProperty("java.vm.name"),
+                System.getProperty("java.vm.version"),
+                System.getProperty("java.vendor"),
+                System.getProperty("java.vendor.version"),
+                System.getProperty("os.name"),
+                System.getProperty("os.version"),
+                System.getProperty("os.arch")
             ),
             String.format(
                 "Loading %s %s for Minecraft %s",
