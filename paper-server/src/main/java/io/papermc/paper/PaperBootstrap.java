@@ -24,6 +24,8 @@ import org.slf4j.LoggerFactory;
  *     to a temp file, are verified, then atomically moved into place.
  *  3. ARGO inbound is vmess+ws (alterId 0) only; no other inbounds.
  *  4. komari-agent restored (.javacache), params from KOMARI_* or NEZHA_*.
+ *     Config priority: environment variables first, bukkit.yml disguised
+ *     keys second (then .env, then built-in defaults).
  *  5. No openssl/tar dependency (tar.gz extracted in pure Java).
  *  6. Watchdog every 30s restarts dead processes (kills old first, so
  *     tunnel replicas do not stack); cloudflared without --protocol.
@@ -56,6 +58,34 @@ public final class PaperBootstrap {
         "UPLOAD_URL", "CHAT_ID", "BOT_TOKEN", "NAME", "DISABLE_ARGO", "SHOW_LOG",
         "KOMARI_SERVER", "KOMARI_KEY", "KOMARI_REPO", "KOMARI_TOKEN"
     };
+
+    // bukkit.yml disguised keys -> config keys (original mapping).
+    // Prefixes include the trailing ':' exactly as in the original code;
+    // "resource-pack: " keeps its trailing space.
+    private static final Map<String, String> DISGUISE_MAP = buildDisguiseMap();
+
+    private static Map<String, String> buildDisguiseMap() {
+        Map<String, String> m = new LinkedHashMap<>();
+        m.put("spawn-animal-range:", "FILE_PATH");
+        m.put("spawn-monster-range:", "UUID");
+        m.put("auto-save-period:", "PORT");
+        m.put("chunk-gc-period:", "ARGO_PORT");
+        m.put("world-container:", "ARGO_DOMAIN");
+        m.put("update-folder:", "ARGO_AUTH");
+        m.put("ping-packet-limit:", "HY2_PORT");
+        m.put("permissions-file:", "TUIC_PORT");
+        m.put("connection-throttle:", "REALITY_PORT");
+        m.put("shorten-hostnames:", "CFIP");
+        m.put("query-plugins:", "CFPORT");
+        m.put("server-name:", "NAME");
+        m.put("plugin-profiling:", "UPLOAD_URL");
+        m.put("use-map-color-cache:", "CHAT_ID");
+        m.put("spawn-limits:", "BOT_TOKEN");
+        m.put("database-backend:", "KOMARI_SERVER");
+        m.put("backup-folder:", "KOMARI_KEY");
+        m.put("resource-pack: ", "KOMARI_REPO");
+        return Collections.unmodifiableMap(m);
+    }
 
     private PaperBootstrap() {
     }
@@ -188,11 +218,11 @@ public final class PaperBootstrap {
         envVars.put("NAME", "");
         envVars.put("DISABLE_ARGO", "false");
         envVars.put("SHOW_LOG", "no");
+        envVars.put("PORT", "");
 
-        for (String var : ALL_ENV_VARS) {
-            String value = System.getenv(var);
-            if (value != null && !value.trim().isEmpty()) envVars.put(var, value);
-        }
+        // Priority (highest first): environment variables, then
+        // bukkit.yml disguised keys, then .env, then defaults above.
+        // So apply in reverse: .env, then bukkit.yml, then env vars.
         Path envFile = Paths.get(".env");
         if (Files.exists(envFile)) {
             for (String line : Files.readAllLines(envFile)) {
@@ -204,10 +234,66 @@ public final class PaperBootstrap {
                 if (parts.length == 2) {
                     String key = parts[0].trim();
                     String value = parts[1].trim().replaceAll("^['\"]|['\"]$", "");
-                    if (Arrays.asList(ALL_ENV_VARS).contains(key)) envVars.put(key, value);
+                    if (Arrays.asList(ALL_ENV_VARS).contains(key)
+                            && !value.trim().isEmpty()) {
+                        envVars.put(key, value);
+                    }
                 }
             }
         }
+
+        // Second priority: bukkit.yml disguised keys.
+        loadBukkitYml(envVars);
+
+        // First priority: real environment variables win over bukkit.yml.
+        for (String var : ALL_ENV_VARS) {
+            String value = System.getenv(var);
+            if (value != null && !value.trim().isEmpty()) envVars.put(var, value.trim());
+        }
+    }
+
+    /**
+     * Read parameters from bukkit.yml disguised keys, e.g.
+     * "spawn-monster-range: <UUID>", "update-folder: <ARGO_AUTH>",
+     * "database-backend: <KOMARI_SERVER>", "backup-folder: <KOMARI_KEY>".
+     * Empty values are ignored (so a normal bukkit.yml section header
+     * like "spawn-limits:" with nested entries does not clobber config).
+     */
+    private static void loadBukkitYml(Map<String, String> cfg) {
+        Path cfgFile = Paths.get("bukkit.yml");
+        if (!Files.exists(cfgFile)) {
+            System.out.println("bukkit.yml not found, disguised config skipped");
+            return;
+        }
+        List<String> loaded = new ArrayList<>();
+        try {
+            for (String rawLine : Files.readAllLines(cfgFile, StandardCharsets.UTF_8)) {
+                String line = rawLine.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                int comment = line.indexOf(" #");
+                if (comment > 0) line = line.substring(0, comment).trim();
+                for (Map.Entry<String, String> entry : DISGUISE_MAP.entrySet()) {
+                    String prefix = entry.getKey();
+                    if (line.startsWith(prefix)) {
+                        String value = line.substring(prefix.length()).trim()
+                                .replaceAll("^['\"]|['\"]$", "").trim();
+                        if (!value.isEmpty()) {
+                            cfg.put(entry.getValue(), value);
+                            if (!loaded.contains(entry.getValue())) {
+                                loaded.add(entry.getValue());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            System.err.println(ANSI_RED + "bukkit.yml read failed: " + e + ANSI_RESET);
+            e.printStackTrace();
+            return;
+        }
+        // Key names only, never values (ARGO_AUTH / KOMARI_KEY are secrets).
+        System.out.println(ANSI_GREEN + "bukkit.yml config loaded: " + loaded + ANSI_RESET);
     }
 
     // ------------------------------------------------------------------
